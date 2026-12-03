@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-gpu-performance-monitoring: gpu performance monitoring component model.
 //!
 //! Real implementation: gpus, events, validation, deterministic storage.

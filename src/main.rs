@@ -1,75 +1,55 @@
-//! SigmaOS-gpu-performance-monitoring — CLI over the persistent gpu store.
+//! SigmaOS-gpu-performance-monitoring — nvidia-smi metrics CLI.
 //!
 //! Commands:
-//!   gpu add <id> <name> [kind] [detail]
-//!   gpu list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_GPU_PERFORMANCE_MONITORING_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/gpu-performance-monitoring.db`.
+//!   list              — GPU product list (nvidia-smi -L)
+//!   metrics           — one-shot metrics table
+//!   watch [secs]      — poll metrics every N seconds (default 2)
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use gpu_performance_monitoring::{Event, Gpu, GpuPerformanceMonitoring};
+use gpu_performance_monitoring::{list_gpus, metrics, GpuMetrics};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-gpu-performance-monitoring: {msg}");
+    eprintln!("sigmaos-gpu-monitor: {msg}");
     ExitCode::FAILURE
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-gpu-performance-monitoring [--store PATH] <command>\n\
+        "usage: sigmaos-gpu-monitor <command>\n\
          \n\
          commands:\n\
-         \x20 gpu add <id> <name> [kind] [detail]\n\
-         \x20 gpu list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 list\n\
+         \x20 metrics\n\
+         \x20 watch [interval-seconds]"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_GPU_PERFORMANCE_MONITORING_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/gpu-performance-monitoring.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME").ok().map(|h| {
-                PathBuf::from(h).join(".local/state/sigmaos/gpu-performance-monitoring.db")
-            })
-        })
-        .unwrap_or_else(|| PathBuf::from("gpu-performance-monitoring.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
+fn fmt_opt(v: Option<f64>, unit: &str) -> String {
+    v.map(|x| format!("{x:.0}{unit}"))
+        .unwrap_or_else(|| "N/A".into())
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn print_metrics(gpus: &[GpuMetrics]) {
+    println!(
+        "{:<3} {:<28} {:>6} {:>12} {:>12} {:>6} {:>8} {:>6}",
+        "idx", "name", "gpu%", "mem used", "mem total", "temp", "power", "fan"
+    );
+    for g in gpus {
+        println!(
+            "{:<3} {:<28} {:>6} {:>12} {:>12} {:>6} {:>8} {:>6}",
+            g.index,
+            g.name,
+            fmt_opt(g.utilization_gpu, "%"),
+            fmt_opt(g.memory_used_mib, "MiB"),
+            fmt_opt(g.memory_total_mib, "MiB"),
+            fmt_opt(g.temperature_c, "C"),
+            fmt_opt(g.power_w, "W"),
+            fmt_opt(g.fan_pct, "%"),
+        );
+    }
 }
 
 fn main() -> ExitCode {
@@ -77,88 +57,45 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some((cmd, rest)) = args.split_first() else {
+        usage();
     };
-    let mut store = match GpuPerformanceMonitoring::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "gpu" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_gpu(Gpu {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    let timeout = Duration::from_secs(10);
+    match cmd.as_str() {
+        "list" => match list_gpus(timeout) {
+            Ok(g) => {
+                for l in &g {
+                    println!("{l}");
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.gpus() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "metrics" => match metrics(timeout) {
+            Ok(g) => {
+                if g.is_empty() {
+                    println!("no GPUs reported");
+                } else {
+                    print_metrics(&g);
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "stats" => {
-            println!("gpus: {}", store.gpu_count());
-            println!("events: {}", store.event_count());
+        "watch" => {
+            let secs: u64 = rest.first().and_then(|s| s.parse().ok()).unwrap_or(2);
+            loop {
+                match metrics(timeout) {
+                    Ok(g) => {
+                        print!("\x1b[2J\x1b[H"); // clear screen
+                        println!("sigmaos-gpu-monitor watch ({}s interval)", secs);
+                        print_metrics(&g);
+                    }
+                    Err(e) => eprintln!("metrics failed: {e}"),
+                }
+                std::thread::sleep(Duration::from_secs(secs.max(1)));
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

@@ -1,178 +1,211 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-gpu-performance-monitoring: gpu performance monitoring component model.
+//! SigmaOS-gpu-performance-monitoring: NVIDIA GPU metrics via nvidia-smi.
 //!
-//! Real implementation: gpus, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation: `nvidia-smi --query-gpu=... --format=csv` for
+//! inventory and metrics, bounded child wait (nvidia-smi can block on
+//! driver-less systems), CSV parsing, and a `--loop` watch mode.
+//!
+//! Binary is `SIGMAOS_NVIDIA_SMI` or `nvidia-smi`.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gpu {
-    pub id: String,
+/// Metrics for one GPU.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuMetrics {
+    /// GPU index.
+    pub index: u32,
+    /// Product name.
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    /// Utilization percent (gpub/enc/dec fields as reported).
+    pub utilization_gpu: Option<f64>,
+    /// Memory used MiB.
+    pub memory_used_mib: Option<f64>,
+    /// Memory total MiB.
+    pub memory_total_mib: Option<f64>,
+    /// Temperature C.
+    pub temperature_c: Option<f64>,
+    /// Power draw W.
+    pub power_w: Option<f64>,
+    /// Fan speed %.
+    pub fan_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Whitelisted query fields → CSV header → struct field.
+const QUERY_FIELDS: &str =
+    "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed";
+
+fn nvidia_smi_bin() -> String {
+    std::env::var("SIGMAOS_NVIDIA_SMI")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nvidia-smi".to_string())
 }
 
-#[derive(Debug)]
-pub enum GpuPerformanceMonitoringError {
-    EmptyGpuName,
-    DuplicateGpu(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for GpuPerformanceMonitoringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyGpuName => write!(f, "gpu name must not be empty"),
-            Self::DuplicateGpu(id) => write!(f, "duplicate gpu {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Parse `nvidia-smi --query-gpu --format=csv` output.
+/// Header line `index, name, utilization.gpu, ...` then one row per GPU.
+/// Values may be `N/A` → `None`.
+pub fn parse_csv(out: &str) -> Vec<GpuMetrics> {
+    let mut lines = out.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let cols: Vec<String> = header
+        .split(',')
+        .map(|c| {
+            // "utilization.gpu [%]" → "utilization_gpu"
+            let base = c.split('[').next().unwrap_or(c);
+            base.trim()
+                .to_ascii_lowercase()
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                .collect::<String>()
+                .trim_matches('_')
+                .to_string()
+        })
+        .collect();
+    let idx = |name: &str| cols.iter().position(|c| c == name);
+    let mut gpus = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
         }
-    }
-}
-
-impl std::error::Error for GpuPerformanceMonitoringError {}
-
-pub struct GpuPerformanceMonitoring {
-    pub name: String,
-    gpus: BTreeMap<String, Gpu>,
-    events: BTreeMap<String, Event>,
-}
-
-impl GpuPerformanceMonitoring {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            gpus: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_gpu(&mut self, item: Gpu) -> Result<(), GpuPerformanceMonitoringError> {
-        if item.name.trim().is_empty() {
-            return Err(GpuPerformanceMonitoringError::EmptyGpuName);
-        }
-        let id = item.id.clone();
-        if self.gpus.contains_key(&id) {
-            return Err(GpuPerformanceMonitoringError::DuplicateGpu(id.clone()));
-        }
-        self.gpus.insert(id, item);
-        Ok(())
-    }
-
-    pub fn gpu_count(&self) -> usize {
-        self.gpus.len()
-    }
-
-    pub fn get_gpu(&self, id: &str) -> Option<&Gpu> {
-        self.gpus.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), GpuPerformanceMonitoringError> {
-        if event.subject.trim().is_empty() {
-            return Err(GpuPerformanceMonitoringError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn gpus(&self) -> impl Iterator<Item = &Gpu> {
-        self.gpus.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.gpus.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, GpuPerformanceMonitoringError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(GpuPerformanceMonitoringError::Io(e)),
+        let cells: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
+        let get = |i: Option<usize>| -> Option<String> {
+            i.and_then(|i| cells.get(i)).map(|s| s.to_string())
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || GpuPerformanceMonitoringError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_gpu(Gpu {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let num = |i: Option<usize>| -> Option<f64> {
+            get(i).and_then(|s| {
+                let s = s
+                    .trim_end_matches(" MiB")
+                    .trim_end_matches(" W")
+                    .trim_end_matches(" %")
+                    .trim_end_matches(" W")
+                    .trim();
+                s.parse::<f64>().ok()
+            })
+        };
+        gpus.push(GpuMetrics {
+            index: num(idx("index")).unwrap_or(0.0) as u32,
+            name: get(idx("name")).unwrap_or_default(),
+            utilization_gpu: num(idx("utilization_gpu")),
+            memory_used_mib: num(idx("memory_used")),
+            memory_total_mib: num(idx("memory_total")),
+            temperature_c: num(idx("temperature_gpu")),
+            power_w: num(idx("power_draw")),
+            fan_pct: num(idx("fan_speed")),
+        });
+    }
+    gpus
+}
+
+/// Run `nvidia-smi --query-gpu=FIELDS --format=csv,noheader,nounits`.
+/// `nounits` gives bare numbers (MiB/W/% stripped), simplifying parse.
+pub fn query(fields: &str, timeout: Duration) -> io::Result<Vec<GpuMetrics>> {
+    let mut child = Command::new(nvidia_smi_bin())
+        .args([
+            format!("--query-gpu={fields}"),
+            "--format=csv,noheader,nounits".to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                if !status.success() {
+                    return Err(io::Error::other("nvidia-smi query failed"));
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
+                let out = child.wait_with_output()?;
+                // With noheader there is no header row — parse rows directly.
+                return Ok(parse_rows(&String::from_utf8_lossy(&out.stdout)));
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "nvidia-smi timed out (no NVIDIA driver?)",
+                    ));
                 }
-                _ => return Err(bad()),
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
-        Ok(store)
+    }
+}
+
+/// Parse headerless CSV rows: index,name,util,mem_used,mem_total,temp,power,fan.
+fn parse_rows(out: &str) -> Vec<GpuMetrics> {
+    let mut gpus = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cells.len() < 8 {
+            continue;
+        }
+        let num = |i: usize| cells.get(i).and_then(|s| s.parse::<f64>().ok());
+        gpus.push(GpuMetrics {
+            index: num(0).unwrap_or(0.0) as u32,
+            name: cells[1].to_string(),
+            utilization_gpu: num(2),
+            memory_used_mib: num(3),
+            memory_total_mib: num(4),
+            temperature_c: num(5),
+            power_w: num(6),
+            fan_pct: num(7),
+        });
+    }
+    gpus
+}
+
+/// Query the standard metric set with a sane timeout.
+pub fn metrics(timeout: Duration) -> io::Result<Vec<GpuMetrics>> {
+    query(QUERY_FIELDS, timeout)
+}
+
+/// `nvidia-smi -L` product list.
+pub fn list_gpus(timeout: Duration) -> io::Result<Vec<String>> {
+    let mut child = Command::new(nvidia_smi_bin())
+        .arg("-L")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                if !status.success() {
+                    return Err(io::Error::other("nvidia-smi -L failed"));
+                }
+                let out = child.wait_with_output()?;
+                return Ok(String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect());
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "nvidia-smi -L timed out",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -180,61 +213,53 @@ impl GpuPerformanceMonitoring {
 mod tests {
     use super::*;
 
-    fn sample_gpu(id: &str, name: &str) -> Gpu {
-        Gpu {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn parse_csv_with_header() {
+        let out = "index, name, utilization.gpu [%], memory.used [MiB], memory.total [MiB], temperature.gpu, power.draw [W], fan.speed [%]\n\
+                   0, NVIDIA GeForce RTX 4060, 45 %, 2048 MiB, 8188 MiB, 52, 35.50 W, 30 %\n\
+                   1, NVIDIA A100, N/A, N/A, 40960 MiB, 41, N/A, N/A\n";
+        let gpus = parse_csv(out);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4060");
+        assert_eq!(gpus[0].utilization_gpu, Some(45.0));
+        assert_eq!(gpus[0].memory_used_mib, Some(2048.0));
+        assert_eq!(gpus[0].temperature_c, Some(52.0));
+        assert_eq!(gpus[1].utilization_gpu, None);
+        assert_eq!(gpus[1].memory_total_mib, Some(40960.0));
+    }
+
+    #[test]
+    fn parse_rows_noheader() {
+        let out = "0, NVIDIA GeForce RTX 4060, 45, 2048, 8188, 52, 35.5, 30\n";
+        let gpus = parse_rows(out);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].utilization_gpu, Some(45.0));
+        assert_eq!(gpus[0].power_w, Some(35.5));
+    }
+
+    #[test]
+    fn metrics_with_stub() {
+        let dir = std::env::temp_dir().join(format!("siggpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("nvidia-smi");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-L\" ]; then echo 'GPU 0: Test GPU (UUID: x)'; else echo '0, Test GPU, 10, 100, 200, 40, 20.5, 0'; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-    }
-
-    #[test]
-    fn test_create() {
-        let m = GpuPerformanceMonitoring::new("GpuPerformanceMonitoring");
-        assert_eq!(m.name, "GpuPerformanceMonitoring");
-        assert_eq!(m.gpu_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_gpu() {
-        let mut m = GpuPerformanceMonitoring::new("GpuPerformanceMonitoring");
-        m.add_gpu(sample_gpu("a1", "Alpha")).unwrap();
-        assert_eq!(m.gpu_count(), 1);
-        assert!(m.get_gpu("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = GpuPerformanceMonitoring::new("GpuPerformanceMonitoring");
-        assert!(m.add_gpu(sample_gpu("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = GpuPerformanceMonitoring::new("GpuPerformanceMonitoring");
-        m.add_gpu(sample_gpu("x", "One")).unwrap();
-        assert!(m.add_gpu(sample_gpu("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = GpuPerformanceMonitoring::new("GpuPerformanceMonitoring");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        std::env::set_var("SIGMAOS_NVIDIA_SMI", &stub);
+        let gpus = metrics(Duration::from_secs(5)).unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].name, "Test GPU");
+        assert_eq!(gpus[0].memory_total_mib, Some(200.0));
+        let list = list_gpus(Duration::from_secs(5)).unwrap();
+        assert_eq!(list.len(), 1);
+        std::env::remove_var("SIGMAOS_NVIDIA_SMI");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

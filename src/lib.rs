@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-gpu-performance-monitoring: NVIDIA GPU metrics via nvidia-smi.
 //!

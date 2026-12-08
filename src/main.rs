@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-gpu-performance-monitoring — nvidia-smi metrics CLI.
 //!
 //! Commands:

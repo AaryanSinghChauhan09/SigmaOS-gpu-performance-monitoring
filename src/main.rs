@@ -16,16 +16,21 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-gpu-monitor <command>\n\
+const USAGE: &str = "usage: sigmaos-gpu-monitor <command>\n\
          \n\
          commands:\n\
          \x20 list\n\
          \x20 metrics\n\
-         \x20 watch [interval-seconds]"
-    );
+         \x20 watch [interval-seconds]";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn fmt_opt(v: Option<f64>, unit: &str) -> String {
@@ -56,7 +61,7 @@ fn print_metrics(gpus: &[GpuMetrics]) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+        help();
     }
     let Some((cmd, rest)) = args.split_first() else {
         usage();

@@ -1,6 +1,6 @@
 ---
 name: sigmaos-gpu-performance-monitoring-maintenance
-description: Maintain SigmaOS-gpu-performance-monitoring (system): GPU Performance Monitoring
+description: "Maintain SigmaOS-gpu-performance-monitoring (system): GPU Performance Monitoring"
 ---
 
 # SigmaOS-gpu-performance-monitoring Maintenance & Parity Skill

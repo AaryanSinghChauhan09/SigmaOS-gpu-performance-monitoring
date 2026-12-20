@@ -1,4 +1,4 @@
-# AGENTS.md — SigmaOS-abs
+# AGENTS.md — SigmaOS-gpu-performance-monitoring
 
 ## Build & Test
 

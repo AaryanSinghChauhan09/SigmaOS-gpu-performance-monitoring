@@ -7,7 +7,7 @@ description = "GPU Performance Monitoring"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-gpu-performance-monitoring"]
 depends_on = []
 
 [maturity]

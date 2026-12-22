@@ -3,7 +3,7 @@ name = "SigmaOS-gpu-performance-monitoring"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS gpu-performance-monitoring component - graphics"
+description = "NVIDIA GPU metrics via nvidia-smi."
 
 [lib]
 name = "gpu_performance_monitoring"

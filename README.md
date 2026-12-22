@@ -1,6 +1,6 @@
 # SigmaOS-gpu-performance-monitoring
 
-- **Description:** GPU Performance Monitoring
+- **Description:** NVIDIA GPU metrics via nvidia-smi.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~373 non-empty LOC
 - **Tests:** `tests/` present

@@ -3,7 +3,7 @@ name = "SigmaOS-gpu-performance-monitoring"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "GPU Performance Monitoring"
+description = "NVIDIA GPU metrics via nvidia-smi."
 upstream = []
 
 [contract]

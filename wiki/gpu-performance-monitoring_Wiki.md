@@ -1,6 +1,6 @@
 # SigmaOS-gpu-performance-monitoring Component Wiki
 
-GPU Performance Monitoring
+NVIDIA GPU metrics via nvidia-smi.
 
 ## Component contract
 

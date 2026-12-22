@@ -1,10 +1,10 @@
 # SigmaOS-gpu-performance-monitoring
 
-GPU Performance Monitoring
+NVIDIA GPU metrics via nvidia-smi.
 
 ## Overview
 
-`SigmaOS-gpu-performance-monitoring` — GPU Performance Monitoring. It follows the fleet-wide
+`SigmaOS-gpu-performance-monitoring` — NVIDIA GPU metrics via nvidia-smi.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

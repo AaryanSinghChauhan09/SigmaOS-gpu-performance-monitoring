@@ -4,7 +4,7 @@ GPU Performance Monitoring
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-gpu-performance-monitoring`
 - **Maturity:** Implemented
 - **Language:** rust
 

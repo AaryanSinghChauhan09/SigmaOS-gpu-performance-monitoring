@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-gpu-performance-monitoring` code, tes
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component" |
+| **Provides** | "sigmaos-gpu-performance-monitoring" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
